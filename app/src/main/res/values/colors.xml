@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="config_card">#1E293B</color>
+    <color name="accent">#22D3EE</color>
+    <color name="btn_bg_normal">#1E293B</color>
+    <color name="btn_bg_pressed">#0EA5E9</color>
+</resources>

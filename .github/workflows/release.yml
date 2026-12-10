@@ -1,0 +1,200 @@
+name: Build & Release APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag (contoh: v2.0.0). Kosongkan untuk update prerelease continuous.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build & Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK 36 & accept licenses
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$SDKMANAGER" ]; then
+            (yes || true) | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Ensure debug keystore exists
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -di debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -alias androiddebugkey \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -storepass android -keypass android \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
+      - name: Build release APK
+        run: |
+          if [ -f gradle/wrapper/gradle-wrapper.jar ] && [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew assembleRelease --no-daemon
+          else
+            gradle assembleRelease --no-daemon
+          fi
+
+      - name: Sign & package APK
+        id: package_apk
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEYSTORE_PROPERTIES: ${{ secrets.KEYSTORE_PROPERTIES }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          INPUT_TAG: ${{ github.event.inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          UNSIGNED_APK=$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)
+          if [ -z "$UNSIGNED_APK" ] || [ ! -f "$UNSIGNED_APK" ]; then
+            echo "::error::Release APK not found under app/build/outputs/apk/release"
+            exit 1
+          fi
+
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR=$(ls -d "$SDK_DIR"/build-tools/* | sort -V | tail -n 1)
+          ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+
+          if [ -n "$INPUT_TAG" ]; then
+            RELEASE_TAG="$INPUT_TAG"
+            IS_PRERELEASE="false"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            RELEASE_TAG="${GITHUB_REF#refs/tags/}"
+            IS_PRERELEASE="false"
+          else
+            RELEASE_TAG="continuous"
+            IS_PRERELEASE="true"
+          fi
+
+          OUT_APK="dist/J2ME-Loader-${RELEASE_TAG}-release.apk"
+          ALIGNED_APK="dist/aligned.apk"
+          "$ZIPALIGN" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          if [ -n "$SIGNING_KEY" ]; then
+            printf '%s' "$SIGNING_KEY" | base64 -di > release.keystore
+            if [ -n "$KEYSTORE_PROPERTIES" ]; then
+              printf '%s' "$KEYSTORE_PROPERTIES" | base64 -di > keystore.properties
+              KS_PASS=$(grep -E '^storePassword=' keystore.properties | cut -d'=' -f2- | tr -d '\r')
+              K_ALIAS=$(grep -E '^keyAlias=' keystore.properties | cut -d'=' -f2- | tr -d '\r')
+              K_PASS=$(grep -E '^keyPassword=' keystore.properties | cut -d'=' -f2- | tr -d '\r')
+            else
+              KS_PASS="${KEYSTORE_PASSWORD:?Set KEYSTORE_PASSWORD or KEYSTORE_PROPERTIES}"
+              K_ALIAS="${KEY_ALIAS:?Set KEY_ALIAS or KEYSTORE_PROPERTIES}"
+              K_PASS="${KEY_PASSWORD:-$KS_PASS}"
+            fi
+            "$APKSIGNER" sign \
+              --ks release.keystore \
+              --ks-pass "pass:$KS_PASS" \
+              --ks-key-alias "$K_ALIAS" \
+              --key-pass "pass:$K_PASS" \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+            SIGN_NOTE="Signed with repository release keystore."
+          else
+            echo "::warning::SIGNING_KEY secret not set; signing APK with a temporary CI keystore."
+            keytool -genkeypair -v \
+              -keystore ci-temp.keystore \
+              -alias ci-release \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -storepass android -keypass android \
+              -dname "CN=J2ME Loader CI,O=J2ME Loader,C=US"
+            "$APKSIGNER" sign \
+              --ks ci-temp.keystore \
+              --ks-pass pass:android \
+              --ks-key-alias ci-release \
+              --key-pass pass:android \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+            SIGN_NOTE="Signed with a temporary CI keystore (set SIGNING_KEY secret for persistent update signatures)."
+          fi
+
+          "$APKSIGNER" verify "$OUT_APK"
+          rm -f "$ALIGNED_APK" release.keystore keystore.properties ci-temp.keystore
+
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "sign_note=$SIGN_NOTE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: j2me-loader-apk
+          path: dist/*.apk
+
+      - name: Publish GitHub Release
+        if: steps.package_apk.outputs.is_prerelease == 'false'
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.package_apk.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: J2ME Loader ${{ steps.package_apk.outputs.release_tag }}
+          body: |
+            Automated APK build for `${{ steps.package_apk.outputs.release_tag }}`.
+            ${{ steps.package_apk.outputs.sign_note }}
+          prerelease: false
+          generate_release_notes: true
+          make_latest: 'true'
+          files: dist/*.apk
+
+      - name: Publish Continuous Pre-release
+        if: steps.package_apk.outputs.is_prerelease == 'true'
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.package_apk.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: J2ME Loader (${{ steps.package_apk.outputs.release_tag }})
+          body: |
+            Automated APK build from latest commits.
+            ${{ steps.package_apk.outputs.sign_note }}
+          prerelease: true
+          generate_release_notes: true
+          files: dist/*.apk
